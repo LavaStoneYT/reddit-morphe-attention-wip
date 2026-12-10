@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.concurrent.ExecutionException;
@@ -36,7 +37,8 @@ public final class TriggerScanner {
             @Override void close();
         }
         Payload image(ScanPost.Media media) throws IOException;
-        /** Metadata-only lookup for an ordinary video with unknown length. */
+        /** Verified duration of this exact media revision. Implementations must fail closed
+         * if duration or revision cannot be established; a feed's unverified claim is not enough. */
         default long duration(ScanPost.Media media) throws IOException { throw new IOException("Video duration unavailable"); }
         Video video(ScanPost.Media media) throws IOException;
     }
@@ -83,20 +85,22 @@ public final class TriggerScanner {
             if (item.kind() == ScanPost.Kind.VIDEO && item.durationMs() >= 120_000) textOnlyGraph = true;
         }
         if (localMatch) return new Verdict(true, 1.0);
+        // Complete a graph-wide duration preflight before any provider call or image/clip
+        // preparation. Do not trust a short duration claimed by the feed, nor stale duration
+        // cache entries for mutable URLs. Duration implementations must bind to the same
+        // immutable revision subsequently opened by video(); absent that guarantee, fail closed.
+        Map<ScanPost.Media, Long> verifiedDurations = new HashMap<>();
         for (ScanPost.Part part : parts) for (ScanPost.Media item : part.post().media()) {
             boolean linked = item.kind() == ScanPost.Kind.LINKED_VIDEO;
-            if (!linked && (textOnlyGraph || item.kind() != ScanPost.Kind.VIDEO || item.durationMs() > 0)) continue;
-            String key = SCHEMA + "metadata-duration-v1/" + digest(item.id() + "\0" + item.url());
-            Double cached = cache.get(key);
-            long duration;
-            if (cached != null && Double.isFinite(cached) && cached > 0 && cached <= Long.MAX_VALUE) duration = Math.round(cached);
-            else {
-                duration = media.duration(item);
-                if (duration <= 0) throw new MediaFailure(MediaFailure.Reason.DURATION);
-                cache.put(key, duration);
-            }
+            boolean ordinary = item.kind() == ScanPost.Kind.VIDEO;
+            boolean gif = item.kind() == ScanPost.Kind.GIF;
+            if (!linked && ((!ordinary && !gif) || textOnlyGraph)) continue;
+            long duration = media.duration(item);
+            if (duration <= 0) throw new MediaFailure(MediaFailure.Reason.DURATION);
+            verifiedDurations.put(item, duration);
             if (duration >= 120_000) {
                 if (linked) throw new MediaFailure(MediaFailure.Reason.LINKED_VIDEO_LONG);
+                if (gif) throw new MediaFailure(MediaFailure.Reason.DURATION);
                 textOnlyGraph = true;
             }
         }
@@ -141,7 +145,9 @@ public final class TriggerScanner {
                         });
                         mediaMax = Math.max(mediaMax, valid(p));
                     } else {
-                        mediaMax = Math.max(mediaMax, video(item, text, mediaKey));
+                        Long verifiedDuration = verifiedDurations.get(item);
+                        if (verifiedDuration == null) throw new MediaFailure(MediaFailure.Reason.DURATION);
+                        mediaMax = Math.max(mediaMax, video(item, text, mediaKey, verifiedDuration));
                     }
                 }
             } catch (IOException | RuntimeException | Error e) { mediaFailure = e; }
@@ -171,18 +177,17 @@ public final class TriggerScanner {
         return new Verdict(false, max);
     }
 
-    private double video(ScanPost.Media item, String context, String key) throws IOException {
-        return once(key + "/video-all", () -> videoUnshared(item, context, key));
+    private double video(ScanPost.Media item, String context, String key, long duration) throws IOException {
+        String verifiedKey = key + "/verified-duration/" + duration;
+        return once(verifiedKey + "/video-all", () -> videoUnshared(item, context, verifiedKey, duration));
     }
 
-    private double videoUnshared(ScanPost.Media item, String context, String key) throws IOException {
-        long duration = item.durationMs();
-        // A GIF served as an MP4 may not carry duration in the model. Remember the measured
-        // duration independently of the answer so a fully cached GIF is not downloaded again.
-        if (duration <= 0) {
-            Double measured = cache.get(SCHEMA + "duration/" + item.id());
-            if (measured != null) duration = Math.round(measured);
-        }
+    private double videoUnshared(ScanPost.Media item, String context, String key, long duration) throws IOException {
+        // A cached or declared long duration must never be used to retrieve a short-video
+        // decision. The outer graph policy handles known ordinary/linked long videos.
+        if (duration >= 2 * VideoScanPlan.MAX_SECTION_MS)
+            throw new MediaFailure(item.kind() == ScanPost.Kind.LINKED_VIDEO
+                    ? MediaFailure.Reason.LINKED_VIDEO_LONG : MediaFailure.Reason.DURATION);
         if (duration > 0) {
             Double result = cachedVideo(key, VideoScanPlan.forDuration(duration));
             if (result != null) return result;
@@ -190,12 +195,14 @@ public final class TriggerScanner {
         models.requireVideoProvider();
         try (MediaSource.Video source = media.video(item)) {
             long measured = source.durationMs();
-            if (item.durationMs() > 0 && Math.abs(item.durationMs() - measured) > 2_000) {
-                throw new MediaFailure(MediaFailure.Reason.DURATION);
-            }
-            if (duration <= 0) duration = measured;
+            // Even a discrepancy within the two-second metadata tolerance can cross the
+            // long-video policy boundary. Never extract or send that video as a short clip.
+            if (measured <= 0) throw new MediaFailure(MediaFailure.Reason.DURATION);
+            if (measured >= 2 * VideoScanPlan.MAX_SECTION_MS)
+                throw new MediaFailure(item.kind() == ScanPost.Kind.LINKED_VIDEO
+                        ? MediaFailure.Reason.LINKED_VIDEO_LONG : MediaFailure.Reason.DURATION);
+            if (duration != measured) throw new MediaFailure(MediaFailure.Reason.DURATION);
             List<VideoScanPlan.Section> sections = VideoScanPlan.forDuration(duration);
-            if (item.durationMs() <= 0) cache.put(SCHEMA + "duration/" + item.id(), duration);
             double max = 0;
             List<PendingVideo> pending = new ArrayList<>();
             Throwable failure = null;

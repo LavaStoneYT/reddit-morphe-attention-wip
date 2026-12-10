@@ -110,6 +110,60 @@ public class TriggerScannerTest {
         var ex=assertThrows(MediaFailure.class,()->s.scan(post,id->null));assertEquals(MediaFailure.Reason.LINKED_VIDEO_LONG,ex.reason);assertEquals(1,probes[0]);
     }
 
+    @Test public void shortFeedClaimRequiresGraphWidePreflightBeforeSendingImages() throws Exception {
+        int[] providerCalls = {0}, images = {0}, videos = {0}, probes = {0};
+        var store = new TriggerScanner.Scores() { public Double get(String k) { return null; } public void put(String k, double v) {} };
+        var media = new TriggerScanner.MediaSource() {
+            public long duration(ScanPost.Media m) { probes[0]++; return 120_000; }
+            public TriggerScanner.Payload image(ScanPost.Media m) { images[0]++; return new TriggerScanner.Payload("image/jpeg", new byte[]{1}); }
+            public Video video(ScanPost.Media m) { videos[0]++; throw new AssertionError("long video opened"); }
+        };
+        var scanner = new TriggerScanner((t, payload, qs) -> {
+            providerCalls[0]++; assertNull("long graph must send only text", payload); return Map.of(STANDARD, .02);
+        }, media, store);
+        var post = new ScanPost("p", "ordinary", List.of(new ScanPost.Media("i", IMAGE, "fixture", 0),
+                new ScanPost.Media("v", VIDEO, "fixture", 119_999)), List.of());
+        assertEquals(.02, scanner.scan(post, id -> null).maximum(), 0);
+        assertEquals(1, probes[0]); assertEquals(1, providerCalls[0]); assertEquals(0, images[0] + videos[0]);
+    }
+    @Test public void failedDurationPreflightStartsNoProviderOrMediaWork() throws Exception {
+        int[] calls = {0};
+        var store = new TriggerScanner.Scores() { public Double get(String k) { return null; } public void put(String k, double v) {} };
+        var media = new TriggerScanner.MediaSource() {
+            public long duration(ScanPost.Media m) throws IOException { throw new IOException("unverified duration"); }
+            public TriggerScanner.Payload image(ScanPost.Media m) { calls[0]++; return null; }
+            public Video video(ScanPost.Media m) { calls[0]++; return null; }
+        };
+        var scanner = new TriggerScanner((t, payload, qs) -> { calls[0]++; return Map.of(STANDARD, .01); }, media, store);
+        var post = new ScanPost("p", "ordinary", List.of(new ScanPost.Media("i", IMAGE, "fixture", 0),
+                new ScanPost.Media("v", VIDEO, "fixture", 119_999)), List.of());
+        assertThrows(IOException.class, () -> scanner.scan(post, id -> null)); assertEquals(0, calls[0]);
+    }
+
+    @Test public void measuredLongOrUnknownDurationNeverProducesVideoSections() throws Exception {
+        for (var kind : List.of(VIDEO, LINKED_VIDEO)) for (long actual : new long[]{0, 120_000, 120_500}) {
+            int[] clips = {0}, mediaRequests = {0}, closed = {0};
+            var store = new TriggerScanner.Scores() { public Double get(String k) { return null; } public void put(String k, double v) {} };
+            var media = new TriggerScanner.MediaSource() {
+                public long duration(ScanPost.Media m) { return 119_999; }
+                public TriggerScanner.Payload image(ScanPost.Media m) { throw new AssertionError(); }
+                public Video video(ScanPost.Media m) { return new Video() {
+                    public long durationMs() { return actual; }
+                    public TriggerScanner.Payload section(Section s) { clips[0]++; return new TriggerScanner.Payload("video/mp4", new byte[]{1}); }
+                    public void close() { closed[0]++; }
+                }; }
+            };
+            var scanner = new TriggerScanner((t, payload, qs) -> {
+                if (payload != null) mediaRequests[0]++;
+                return Map.of(STANDARD, .01, START, .01);
+            }, media, store);
+            var post = new ScanPost("p", "ordinary", List.of(new ScanPost.Media("v", kind, "fixture", 119_999)), List.of());
+            var failure = assertThrows(MediaFailure.class, () -> scanner.scan(post, id -> null));
+            assertEquals(actual > 0 && kind == LINKED_VIDEO ? MediaFailure.Reason.LINKED_VIDEO_LONG : MediaFailure.Reason.DURATION, failure.reason);
+            assertEquals(0, clips[0]); assertEquals(0, mediaRequests[0]); assertEquals(1, closed[0]);
+        }
+    }
+
     @Test public void unknownLinkedShortIsScreenedAndFailureDoesNotClear() throws Exception {
         int[] probes={0},clips={0},calls={0}; var cache=new HashMap<String,Double>();
         var scores=new TriggerScanner.Scores(){public Double get(String k){return cache.get(k);}public void put(String k,double v){cache.put(k,v);}};
@@ -161,14 +215,14 @@ public class TriggerScannerTest {
         var s=new TriggerScanner((text,data,q)->{modelCalls[0]++;return Map.of(STANDARD,.02);},source,store);
         var longPost = new ScanPost("p","ordinary",List.of(new ScanPost.Media("i",IMAGE,"image",0),new ScanPost.Media("v",VIDEO,"long",0)),List.of());
         assertEquals(.02,s.scan(longPost,id->null).maximum(),0); assertEquals(1,probes[0]); assertEquals(0,downloads[0]); assertEquals(1,modelCalls[0]);
-        s.scan(longPost,id->null); assertEquals(1,probes[0]); assertEquals(1,modelCalls[0]);
+        s.scan(longPost,id->null); assertEquals(2,probes[0]); assertEquals(1,modelCalls[0]);
         var bad=new ScanPost("bad","ordinary",List.of(new ScanPost.Media("v2",VIDEO,"bad",0)),List.of());
         assertThrows(IOException.class,()->s.scan(bad,id->null)); assertEquals(0,downloads[0]); assertEquals(1,modelCalls[0]);
         var shortPost=new ScanPost("short","ordinary",List.of(new ScanPost.Media("v3",VIDEO,"short",0)),List.of());
         assertEquals(.02,s.scan(shortPost,id->null).maximum(),0); assertEquals(1,downloads[0]); assertEquals(3,modelCalls[0]);
-        assertEquals(3,probes[0]);s.scan(shortPost,id->null);assertEquals(3,probes[0]);
+        assertEquals(4,probes[0]);s.scan(shortPost,id->null);assertEquals(5,probes[0]);
         var localHit=new ScanPost("hit",EXPLICIT_TERM,List.of(new ScanPost.Media("v4",VIDEO,"bad",0)),List.of());
-        assertTrue(s.scan(localHit,id->null).localHit());assertEquals(3,probes[0]);
+        assertTrue(s.scan(localHit,id->null).localHit());assertEquals(5,probes[0]);
     }
 
     @Test public void aKnownLongQuoteMakesTheWholeGraphTextOnly() throws Exception {
@@ -197,6 +251,7 @@ public class TriggerScannerTest {
             public void put(String k, double p) { db.put(k, p); }
         };
         var source = new TriggerScanner.MediaSource() {
+            public long duration(ScanPost.Media m) { return 119_750; }
             public TriggerScanner.Payload image(ScanPost.Media m) { throw new AssertionError(); }
             public Video video(ScanPost.Media m) { return new Video() {
                 public long durationMs() { return 119_750; }
@@ -310,6 +365,7 @@ public class TriggerScannerTest {
             public void put(String k, double p) { cache.put(k, p); }
         };
         var media = new TriggerScanner.MediaSource() {
+            public long duration(ScanPost.Media m) { return 1250; }
             public TriggerScanner.Payload image(ScanPost.Media m) { throw new AssertionError(); }
             public Video video(ScanPost.Media m) {
                 downloads.incrementAndGet();
