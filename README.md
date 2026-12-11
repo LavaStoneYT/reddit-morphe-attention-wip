@@ -5,7 +5,7 @@
 ## Components
 
 - `limits/`: quota engine, strict JSON state codec, and Android `SharedPreferences` adapter. They are not attached to Reddit visibility events, settings or migration.
-- `attention/`: adaptive mix planner and bounded screening scheduler. These need Reddit observations, verified viewport events, callbacks and safe UI integration.
+- `attention/`: adaptive mix planner, bounded screening scheduler, and a standalone two-phase display-admission primitive. Reservations coordinate a shared controller but do not spend quota; the draw callback accounts for displays. These need verified Reddit observations, actual viewport callbacks, synchronized settings changes, release of cancelled tickets, and safe UI integration.
 - `trigger/`: scanner, lexicon, probability parsing, media planning, provider client and an Android Keystore credential-settings adapter. The adapter passed a separate Android synthetic-fixture probe; it is not connected to consent or settings UI. Provider requests and response handling have mock coverage, not end-to-end media verification.
 - `android/`: isolated quota instrumentation probe and settings instrumentation/checks. Neither is a Reddit test.
 - `tools/`: read-only DEX inspection utilities. A version-specific APK survey found a post-title element and a `PostPreviewFeedElement` composite containing a title element and a Reddit `Link`. These are leads, not proof of coverage, complete safe screening data, a pre-draw gate, pagination control, or visible-post accounting. Obfuscated class identifiers are version-specific.
@@ -14,7 +14,7 @@ The code derives from the prior GPLv3 Piko work; see `LICENSE` and `NOTICE`. Act
 
 ## Verification
 
-- **57 JVM tests passed in E2B** on the standalone core, using mock/synthetic inputs. These are not Reddit integration tests.
+- **63 JVM tests passed in E2B** on the standalone core, using mock/synthetic inputs, including admission reservations, cancellation, screen states and quota-window changes. These are not Reddit integration tests.
 - The core now notifies owners of discarded scheduled jobs and performs a graph-wide duration preflight before provider or media requests. It rejects invalid durations and long linked videos, handles long native video graphs as text-only, and rejects a clip if its opened duration disagrees with preflight. This is not an end-to-end guarantee: `MediaSource.duration()` must verify an immutable media revision bound to the later opened content, but no such Reddit adapter exists. Mutable or incorrectly verified media could still invalidate the assumption, so do not rely on it.
 - A separate Android 16 instrumentation app passed synthetic Android Keystore credential round-trip, preference ciphertext, threshold/consent, corruption and clearing checks. It was not Reddit and did not test persistence across process restart, backup/restore, real credentials or UI integration.
 - A **separate** Android 16 instrumentation app tested real `SharedPreferences` quota reload via a new store instance, shared window boundary, persisted reset and rejection of a corrupt record. It did **not** test a process restart or Reddit. An older probe log uses the word “restart” for new-store reload.
