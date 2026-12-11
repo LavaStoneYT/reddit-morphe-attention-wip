@@ -10,7 +10,9 @@ java -cp "$tmp:$cp" org.junit.runner.JUnitCore \
   app.morphe.extension.reddit.limits.AndroidQuotaStoreTest \
   app.morphe.extension.reddit.attention.AdaptiveMixTest \
   app.morphe.extension.reddit.attention.DisplayGateTest \
+  app.morphe.extension.reddit.attention.LoadedRowFilterTest \
   app.morphe.extension.reddit.attention.ScanSchedulerTest \
+  app.morphe.extension.reddit.attention.ScreeningCoordinatorTest \
   app.morphe.extension.reddit.trigger.TriggerScannerTest \
   app.morphe.extension.reddit.trigger.DecisionProbabilityTest \
   app.morphe.extension.reddit.trigger.DecisionClientTest \

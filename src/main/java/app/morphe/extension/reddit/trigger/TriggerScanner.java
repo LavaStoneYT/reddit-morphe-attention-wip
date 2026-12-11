@@ -48,7 +48,8 @@ public final class TriggerScanner {
         public boolean hides(double threshold) { return localHit || (maximum >= 0 && maximum >= threshold); }
     }
 
-    private static final String SCHEMA = "post-screen-v2/";
+    // v3 binds media decisions to the actual payload bytes, not merely a mutable URL.
+    private static final String SCHEMA = "post-screen-v3/";
     private static final List<String> STANDARD = List.of(VideoScanPlan.STANDARD);
     private final Models models;
     private final MediaSource media;
@@ -75,26 +76,20 @@ public final class TriggerScanner {
         TriggerLexicon lexicon = TriggerLexicon.bundled();
         boolean localMatch = false;
         for (ScanPost.Part part : parts) if (lexicon.hides(part.post().text())) localMatch = true;
-        // Linked/card video is a separate policy: known long clips are blocked without
-        // requesting either metadata or provider. Resolve unknown linked lengths even when
-        // an ordinary long video elsewhere would otherwise make the graph text-only.
-        boolean textOnlyGraph = false;
-        for (ScanPost.Part part : parts) for (ScanPost.Media item : part.post().media()) {
-            if (item.kind() == ScanPost.Kind.LINKED_VIDEO && item.durationMs() >= 120_000)
-                throw new MediaFailure(MediaFailure.Reason.LINKED_VIDEO_LONG);
-            if (item.kind() == ScanPost.Kind.VIDEO && item.durationMs() >= 120_000) textOnlyGraph = true;
-        }
         if (localMatch) return new Verdict(true, 1.0);
-        // Complete a graph-wide duration preflight before any provider call or image/clip
-        // preparation. Do not trust a short duration claimed by the feed, nor stale duration
-        // cache entries for mutable URLs. Duration implementations must bind to the same
-        // immutable revision subsequently opened by video(); absent that guarantee, fail closed.
+        // Verify every video/GIF in the loaded graph before any provider call or media
+        // preparation. A feed's claim of a long duration is no more authoritative than
+        // its claim of a short one: trusting it could wrongly skip a short video's media.
+        // Even when one ordinary video is long, unknown other durations fail closed.
+        // Implementations must bind this measurement to the immutable revision opened
+        // later by video(); when that cannot be guaranteed they must throw.
+        boolean textOnlyGraph = false;
         Map<ScanPost.Media, Long> verifiedDurations = new HashMap<>();
         for (ScanPost.Part part : parts) for (ScanPost.Media item : part.post().media()) {
             boolean linked = item.kind() == ScanPost.Kind.LINKED_VIDEO;
             boolean ordinary = item.kind() == ScanPost.Kind.VIDEO;
             boolean gif = item.kind() == ScanPost.Kind.GIF;
-            if (!linked && ((!ordinary && !gif) || textOnlyGraph)) continue;
+            if (!linked && !ordinary && !gif) continue;
             long duration = media.duration(item);
             if (duration <= 0) throw new MediaFailure(MediaFailure.Reason.DURATION);
             verifiedDurations.put(item, duration);
@@ -137,13 +132,11 @@ public final class TriggerScanner {
                 for (ScanPost.Media item : post.media()) {
                     String mediaKey = SCHEMA + "media/" + item.id() + '/' + revision;
                     if (item.kind() == ScanPost.Kind.IMAGE) {
-                        String key = mediaKey + "/image/porn";
-                        Double p = cache.get(key);
-                        if (p == null) p = once(key, () -> {
-                            Double current = cache.get(key);
-                            return current != null ? valid(current) : requestAndStore(key, text, media.image(item));
-                        });
-                        mediaMax = Math.max(mediaMax, valid(p));
+                        // Mutable URLs/IDs are not content revisions. Read the actual image
+                        // before lookup, so cached decisions cannot clear changed bytes.
+                        Payload image = checkedPayload(media.image(item), "image/");
+                        String key = mediaKey + "/image/" + payloadDigest(image) + "/porn";
+                        mediaMax = Math.max(mediaMax, single(key, text, image));
                     } else {
                         Long verifiedDuration = verifiedDurations.get(item);
                         if (verifiedDuration == null) throw new MediaFailure(MediaFailure.Reason.DURATION);
@@ -179,7 +172,9 @@ public final class TriggerScanner {
 
     private double video(ScanPost.Media item, String context, String key, long duration) throws IOException {
         String verifiedKey = key + "/verified-duration/" + duration;
-        return once(verifiedKey + "/video-all", () -> videoUnshared(item, context, verifiedKey, duration));
+        // Sharing by URL/duration alone could merge two different revisions. Per-section
+        // decisions are keyed after extraction using a digest of the actual payload.
+        return videoUnshared(item, context, verifiedKey, duration);
     }
 
     private double videoUnshared(ScanPost.Media item, String context, String key, long duration) throws IOException {
@@ -188,10 +183,6 @@ public final class TriggerScanner {
         if (duration >= 2 * VideoScanPlan.MAX_SECTION_MS)
             throw new MediaFailure(item.kind() == ScanPost.Kind.LINKED_VIDEO
                     ? MediaFailure.Reason.LINKED_VIDEO_LONG : MediaFailure.Reason.DURATION);
-        if (duration > 0) {
-            Double result = cachedVideo(key, VideoScanPlan.forDuration(duration));
-            if (result != null) return result;
-        }
         models.requireVideoProvider();
         try (MediaSource.Video source = media.video(item)) {
             long measured = source.durationMs();
@@ -210,16 +201,17 @@ public final class TriggerScanner {
             // prepare the next section; both requests still belong to the same media-bearing post.
             try {
                 for (VideoScanPlan.Section section : sections) {
+                    Payload clip = checkedPayload(source.section(section), "video/");
+                    String sectionContentKey = key + "/payload/" + payloadDigest(clip);
                     boolean missing = false;
                     for (String question : section.questions()) {
-                        Double p = cache.get(VideoScanPlan.sectionKey(key, section, question));
+                        Double p = cache.get(VideoScanPlan.sectionKey(sectionContentKey, section, question));
                         if (p == null) missing = true; else max = Math.max(max, valid(p));
                     }
                     if (missing) {
-                        Payload clip = source.section(section);
                         FutureTask<Map<String, Double>> task = new FutureTask<>(() -> models.decide(context, clip, section.questions()));
                         textExecutor.execute(task);
-                        pending.add(new PendingVideo(section, task));
+                        pending.add(new PendingVideo(section, sectionContentKey, task));
                     }
                 }
             } catch (IOException | RuntimeException | Error error) { failure = error; }
@@ -235,7 +227,7 @@ public final class TriggerScanner {
                     }
                     for (String q : request.section.questions()) valid(result.get(q));
                     for (String q : request.section.questions()) {
-                        String partKey = VideoScanPlan.sectionKey(key, request.section, q);
+                        String partKey = VideoScanPlan.sectionKey(request.contentKey, request.section, q);
                         Double p = cache.get(partKey);
                         if (p == null) { p = valid(result.get(q)); cache.put(partKey, p); }
                         max = Math.max(max, valid(p));
@@ -255,18 +247,30 @@ public final class TriggerScanner {
         }
     }
 
-    private record PendingVideo(VideoScanPlan.Section section, FutureTask<Map<String, Double>> task) {}
+    private record PendingVideo(VideoScanPlan.Section section, String contentKey,
+                                FutureTask<Map<String, Double>> task) {}
 
-    private Double cachedVideo(String key, List<VideoScanPlan.Section> sections) throws IOException {
-        double max = 0;
-        for (VideoScanPlan.Section section : sections) {
-            for (String question : section.questions()) {
-                Double p = cache.get(VideoScanPlan.sectionKey(key, section, question));
-                if (p == null) return null;
-                max = Math.max(max, valid(p));
+    private static Payload checkedPayload(Payload value, String expectedType) throws IOException {
+        if (value == null || value.mimeType() == null || !value.mimeType().startsWith(expectedType)
+                || value.bytes() == null || value.bytes().length == 0)
+            throw new IOException("Unverifiable media payload");
+        return new Payload(value.mimeType(), value.bytes().clone());
+    }
+
+    private static String payloadDigest(Payload value) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] type = value.mimeType().getBytes(StandardCharsets.UTF_8);
+            md.update((byte)(type.length >>> 24)); md.update((byte)(type.length >>> 16));
+            md.update((byte)(type.length >>> 8)); md.update((byte)type.length); md.update(type);
+            byte[] bytes = md.digest(value.bytes());
+            final char[] hex = "0123456789abcdef".toCharArray();
+            char[] out = new char[bytes.length * 2];
+            for (int i = 0; i < bytes.length; i++) {
+                out[2*i] = hex[(bytes[i] & 255) >>> 4]; out[2*i+1] = hex[bytes[i] & 15];
             }
-        }
-        return max;
+            return new String(out);
+        } catch (NoSuchAlgorithmException e) { throw new AssertionError(e); }
     }
 
     private double single(String key, String context, Payload payload) throws IOException {

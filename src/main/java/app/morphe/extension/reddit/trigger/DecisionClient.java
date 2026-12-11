@@ -57,7 +57,7 @@ public final class DecisionClient implements TriggerScanner.Models {
         public String explanation() {
             return switch (this) {
                 case NO_PROVIDER -> "Add a provider in Porn-trigger filter settings.";
-                case NO_VIDEO_PROVIDER -> "Video and GIF screening needs Gemini or a Cloudflare Workers AI token and account ID.";
+                case NO_VIDEO_PROVIDER -> "Video and GIF screening needs a Cloudflare Workers AI token and account ID.";
                 case CREDENTIALS_UNAVAILABLE -> "Saved credentials couldn’t be read. Clear them and enter them again.";
                 case REJECTED -> "Check the saved credentials and model permissions.";
                 case RATE_LIMIT -> "The provider is limiting requests. Try again later.";
@@ -86,21 +86,17 @@ public final class DecisionClient implements TriggerScanner.Models {
     }
 
     @Override public void requireVideoProvider() throws Failure {
-        if (!keys.hasCloudflare() && !keys.hasGemini()) throw new Failure(Problem.NO_VIDEO_PROVIDER);
+        if (!keys.hasCloudflare()) throw new Failure(Problem.NO_VIDEO_PROVIDER);
     }
 
     @Override public Map<String, Double> decide(String context, TriggerScanner.Payload payload,
                                                 List<String> questionIds) throws Failure {
         boolean video = payload != null && payload.mimeType().startsWith("video/");
         if (video) {
+            // Reddit policy sends short video/GIF sections only to Clef Omni. A failed or
+            // unavailable Cloudflare decision is not permission to send video elsewhere.
             requireVideoProvider();
-            // Preserve the previously selected video provider when it is configured. Gemini can
-            // now handle inline video as well, and serves as a fallback when Cloudflare fails.
-            if (keys.hasCloudflare()) {
-                try { return cloudflare(context, payload, questionIds); }
-                catch (Failure error) { if (!keys.hasGemini()) throw error; }
-            }
-            return gemini(context, payload, questionIds);
+            return cloudflare(context, payload, questionIds);
         }
         if (keys.hasGemini()) {
             try { return gemini(context, payload, questionIds); }
