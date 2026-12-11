@@ -7,6 +7,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
@@ -27,15 +30,20 @@ public final class ScreeningCoordinator {
         int failures;
         long retryAt;
         final LinkedHashSet<Runnable> wakes = new LinkedHashSet<>();
+        ScheduledFuture<?> retryWake;
         Entry(LoadedRowFilter.Identity identity, int failures) { this.identity=identity; this.failures=failures; }
     }
     private final ScanScheduler scheduler;
     private final LongSupplier monotonicMillis;
+    private final ScheduledThreadPoolExecutor retryTimer = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "Reddit-screen-retry"); thread.setDaemon(true); return thread;
+    });
     // Canonical ID -> latest revision. Bounded independently of content text and payloads.
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(16, .75f, true);
     public ScreeningCoordinator(LongSupplier monotonicMillis) { this(new ScanScheduler(), monotonicMillis); }
     ScreeningCoordinator(ScanScheduler scheduler, LongSupplier monotonicMillis) {
         this.scheduler=Objects.requireNonNull(scheduler); this.monotonicMillis=Objects.requireNonNull(monotonicMillis);
+        retryTimer.setRemoveOnCancelPolicy(true);
     }
 
     /**
@@ -58,11 +66,21 @@ public final class ScreeningCoordinator {
                     old.wakes.add(wake);
                     return new Result(State.PENDING,null);
                 }
-                if (monotonicMillis.getAsLong()<old.retryAt) return new Result(State.FAILED,null);
+                long now=monotonicMillis.getAsLong();
+                if (now<old.retryAt) {
+                    if (old.wakes.size()>=32 && !old.wakes.contains(wake)) return new Result(State.FAILED,null);
+                    old.wakes.add(wake);
+                    if (old.retryWake==null)
+                        old.retryWake=retryTimer.schedule(()->retryWake(old),old.retryAt-now,TimeUnit.MILLISECONDS);
+                    return new Result(State.FAILED,null);
+                }
             }
             if (old==null && entries.size()>=CAPACITY && !evictFinished()) return new Result(State.FAILED,null);
             int failures=old!=null && old.identity.equals(identity) ? old.failures : 0;
-            if (old!=null && old.phase==Phase.PENDING) {staleWakes=List.copyOf(old.wakes);old.wakes.clear();}
+            if (old!=null) {
+                if (old.retryWake!=null) old.retryWake.cancel(false);
+                staleWakes=List.copyOf(old.wakes);old.wakes.clear();
+            }
             next=new Entry(identity,failures); next.wakes.add(wake); entries.put(identity.id(),next);
         }
         staleWakes.forEach(ScreeningCoordinator::wake);
@@ -83,7 +101,10 @@ public final class ScreeningCoordinator {
     private synchronized boolean evictFinished() {
         for (var iterator=entries.entrySet().iterator();iterator.hasNext();) {
             Map.Entry<String,Entry> item=iterator.next();
-            if (item.getValue().phase!=Phase.PENDING) { iterator.remove();return true; }
+            if (item.getValue().phase!=Phase.PENDING && item.getValue().wakes.isEmpty()) {
+                if (item.getValue().retryWake!=null) item.getValue().retryWake.cancel(false);
+                iterator.remove();return true;
+            }
         }
         return false;
     }
@@ -112,6 +133,15 @@ public final class ScreeningCoordinator {
         }
         notifications.forEach(ScreeningCoordinator::wake);
     }
+    private void retryWake(Entry entry) {
+        List<Runnable> notifications=List.of();
+        synchronized (this) {
+            if (entries.get(entry.identity.id())==entry && entry.phase==Phase.FAILED) {
+                entry.retryWake=null; notifications=List.copyOf(entry.wakes);entry.wakes.clear();
+            }
+        }
+        notifications.forEach(ScreeningCoordinator::wake);
+    }
     private static void wake(Runnable wake) {try {wake.run();} catch (RuntimeException ignored) {}}
-    void shutdownForTest() { scheduler.shutdownForTest(); }
+    void shutdownForTest() { retryTimer.shutdownNow(); scheduler.shutdownForTest(); }
 }

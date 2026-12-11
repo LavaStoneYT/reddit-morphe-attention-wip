@@ -43,6 +43,16 @@ public class ScreeningCoordinatorTest {
             assertEquals(ScreeningCoordinator.State.BLOCKED,coordinator.getOrSchedule(rev2,false,null,()->{throw new AssertionError();},.1,()->{}).state());
         } finally {release.countDown();coordinator.shutdownForTest();}
     }
+    @Test public void failedJobSchedulesWakeAtBackoffExpiry() throws Exception {
+        var now=new AtomicLong(1000);var c=new ScreeningCoordinator(now::get);var first=new CountDownLatch(1);var retry=new CountDownLatch(1);
+        try {
+            c.getOrSchedule(ID,false,null,()->{throw new IOException("test");},.1,first::countDown);
+            assertTrue(first.await(2,TimeUnit.SECONDS));
+            now.set(5999); // one millisecond remains of the initial five-second backoff
+            assertEquals(ScreeningCoordinator.State.FAILED,c.getOrSchedule(ID,false,null,()->null,.1,retry::countDown).state());
+            assertTrue("no scheduled retry wake",retry.await(2,TimeUnit.SECONDS));
+        } finally {c.shutdownForTest();}
+    }
     @Test public void invalidScoreIsFailedNotClear() throws Exception {
         var c=new ScreeningCoordinator(()->0L);var wake=new CountDownLatch(1);
         try {

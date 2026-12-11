@@ -15,5 +15,6 @@ java -cp "$tmp:$cp" org.junit.runner.JUnitCore \
   app.morphe.extension.reddit.attention.ScreeningCoordinatorTest \
   app.morphe.extension.reddit.trigger.TriggerScannerTest \
   app.morphe.extension.reddit.trigger.DecisionProbabilityTest \
+  app.morphe.extension.reddit.trigger.AndroidScoreStoreTest \
   app.morphe.extension.reddit.trigger.DecisionClientTest \
   app.morphe.extension.reddit.trigger.RedditBenignLexiconTest
